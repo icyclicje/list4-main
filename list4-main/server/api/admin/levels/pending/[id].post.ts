@@ -1,0 +1,155 @@
+import { getDb } from '~/server/db'
+import { requireMod } from '~/server/utils/auth'
+import { sendInboxMessage } from '~/server/utils/inbox'
+
+/**
+ * Approve or reject a pending level submission.
+ * On approve, the level is inserted into `levels` at `placement` (other rows
+ * at-and-below shift down by 1). The new row is marked permanent so future
+ * sheet imports won't overwrite it.
+ */
+export default defineEventHandler(async (event) => {
+  const account = requireMod(event)
+  const id = Number(getRouterParam(event, 'id'))
+  if (!Number.isInteger(id) || id <= 0) {
+    throw createError({ statusCode: 400, statusMessage: 'Invalid id' })
+  }
+  const body = await readBody<{ action: 'approve' | 'reject' | 'await'; placement?: number; reason?: string }>(event)
+  if (body.action !== 'approve' && body.action !== 'reject' && body.action !== 'await') {
+    throw createError({ statusCode: 400, statusMessage: 'Invalid action' })
+  }
+  const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
+
+  const db = getDb()
+  const sub = db.prepare(`SELECT * FROM pending_levels WHERE id = ? AND status = 'pending'`).get(id) as any
+  if (!sub) throw createError({ statusCode: 404, statusMessage: 'Submission not found or already decided.' })
+
+  if (body.action === 'reject') {
+    db.prepare(`UPDATE pending_levels SET status='rejected', decided_by=?, decided_at=datetime('now') WHERE id = ?`)
+      .run(account.id, id)
+    if (sub.submitted_by) {
+      sendInboxMessage(db, sub.submitted_by, {
+        kind: 'level_rejected',
+        subject: `Your submission for "${sub.name ?? `Level ${sub.gd_id}`}" was rejected`,
+        body: reason || null,
+        related_kind: 'pending_level',
+        related_id: sub.id,
+        sent_by: account.id,
+      })
+    }
+    return { ok: true }
+  }
+
+  // --- send to awaiting placement (publicly visible holding list) ---
+  if (body.action === 'await') {
+    const submitter = sub.submitted_by
+      ? (db.prepare(`SELECT username FROM accounts WHERE id = ?`).get(sub.submitted_by) as { username: string } | undefined)?.username ?? null
+      : null
+    db.exec('BEGIN')
+    try {
+      db.prepare(
+        `INSERT INTO awaiting_levels
+          (gd_id, name, fps, game_version, verification, verification_url, verifier, verify_date,
+           gddl_tier, difficulty, enjoyment, main_skillset, tags, notes, submitter, pending_id, approved_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        sub.gd_id,
+        sub.name ?? `Level ${sub.gd_id}`,
+        sub.fps,
+        sub.game_version,
+        sub.verification,
+        sub.verification_url,
+        sub.verifier,
+        sub.verify_date,
+        sub.gddl_tier,
+        sub.difficulty,
+        sub.enjoyment,
+        sub.main_skillset,
+        sub.tags,
+        sub.notes,
+        submitter,
+        sub.id,
+        account.id,
+      )
+      db.prepare(
+        `UPDATE pending_levels SET status='approved', decided_by=?, decided_at=datetime('now') WHERE id = ?`,
+      ).run(account.id, id)
+      db.exec('COMMIT')
+    } catch (e) {
+      db.exec('ROLLBACK')
+      throw e
+    }
+    return { ok: true, awaiting: true }
+  }
+
+  // --- approve ---
+  const placement = Number(body.placement)
+  if (!Number.isInteger(placement) || placement <= 0) {
+    throw createError({ statusCode: 400, statusMessage: 'A valid placement (1-based position) is required.' })
+  }
+
+  // Decide which list to insert into: void list (no difficulty opinion) vs main.
+  const goesToVoid = !sub.gddl_tier && !sub.difficulty
+  const isPermanent = !goesToVoid // void rows live in their own table; the permanent flag is for the main list
+
+  db.exec('BEGIN')
+  try {
+    if (goesToVoid) {
+      // Shift later positions down by one to make room. Done in two steps via
+      // negative placeholders to avoid the UNIQUE-constraint collisions SQLite
+      // would otherwise hit while the UPDATE walks the rows.
+      const maxPos = (db.prepare(`SELECT MAX(position) AS m FROM void_levels`).get() as { m: number | null }).m ?? 0
+      const insertPos = Math.min(placement, maxPos + 1)
+      db.prepare(`UPDATE void_levels SET position = -(position + 1) WHERE position >= ?`).run(insertPos)
+      db.prepare(`UPDATE void_levels SET position = -position WHERE position < 0`).run()
+      db.prepare(
+        `INSERT INTO void_levels (position, name, gd_id, verify_date, demon_ranking, placement_source,
+                                  verification, verification_url, added_on)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+      ).run(
+        insertPos,
+        sub.name ?? `Level ${sub.gd_id}`,
+        sub.gd_id,
+        sub.verify_date,
+        sub.difficulty,
+        'ALL Submission',
+        sub.verification,
+        sub.verification_url,
+      )
+    } else {
+      // Shift main list positions down by one. Same negate-then-flip pattern.
+      const maxPos = (db.prepare(`SELECT MAX(position) AS m FROM levels`).get() as { m: number | null }).m ?? 0
+      const insertPos = Math.min(placement, maxPos + 1)
+      db.prepare(`UPDATE levels SET position = -(position + 1) WHERE position >= ?`).run(insertPos)
+      db.prepare(`UPDATE levels SET position = -position WHERE position < 0`).run()
+      db.prepare(
+        `INSERT INTO levels
+          (position, name, gd_id, gddl_tier, difficulty, main_skillset, verify_date,
+           verification, verification_url, year_verified, category, source_tab,
+           creator, permanent, enjoyment)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'classic', 'ALL Submission', NULL, 1, ?)`,
+      ).run(
+        insertPos,
+        sub.name ?? `Level ${sub.gd_id}`,
+        sub.gd_id,
+        sub.gddl_tier,
+        sub.difficulty,
+        sub.main_skillset,
+        sub.verify_date,
+        sub.verification,
+        sub.verification_url,
+        sub.verify_date && /^\d{4}/.test(sub.verify_date) ? Number(sub.verify_date.slice(0, 4)) : null,
+        sub.enjoyment,
+      )
+    }
+
+    db.prepare(`UPDATE pending_levels SET status='approved', decided_by=?, decided_at=datetime('now'), placement=? WHERE id = ?`)
+      .run(account.id, placement, id)
+    db.exec('COMMIT')
+  } catch (e) {
+    db.exec('ROLLBACK')
+    throw e
+  }
+
+  return { ok: true, voided: goesToVoid, permanent: isPermanent }
+})
